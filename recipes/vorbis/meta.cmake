@@ -5,3 +5,6 @@ else()
     set(DEP_LIBS vorbis vorbisenc vorbisfile)
 endif()
 set(DEP_SYSTEM_HEADER vorbis/codec.h)
+
+# Supported on wasm (built by build_platform.cmake for OS=wasm)
+set(DEP_WASM ON)
