@@ -161,6 +161,33 @@ function(_bd_cmake_build srcdir)
         list(APPEND _configure_args
             -DCMAKE_TOOLCHAIN_FILE=${_emscripten_toolchain}
             -DBUILD_SHARED_LIBS=OFF)
+    elseif(BD_OS STREQUAL "ios")
+        # Cross-compile with the app's own iOS toolchain. Forward both the plain CMake
+        # Apple vars and PLATFORM/ARCHS/DEPLOYMENT_TARGET, since some wrappers (e.g.
+        # leetal/ios-cmake) read the latter and override the former with their own defaults.
+        if(NOT CMAKE_TOOLCHAIN_FILE)
+            message(FATAL_ERROR "[${BD_NAME}] OS=ios requires the outer configure to set CMAKE_TOOLCHAIN_FILE (an iOS toolchain)")
+        endif()
+        list(APPEND _configure_args
+            -DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE}
+            -DCMAKE_SYSTEM_NAME=${CMAKE_SYSTEM_NAME}
+            -DCMAKE_OSX_SYSROOT=${CMAKE_OSX_SYSROOT}
+            -DCMAKE_OSX_ARCHITECTURES=${CMAKE_OSX_ARCHITECTURES}
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET}
+            -DPLATFORM=${PLATFORM}
+            -DARCHS=${ARCHS}
+            -DDEPLOYMENT_TARGET=${DEPLOYMENT_TARGET})
+    elseif(BD_OS STREQUAL "android")
+        # Cross-compile with the Android NDK's own toolchain file, forwarding the
+        # same ABI/platform level the outer (Gradle-driven) configure was set up with.
+        if(NOT CMAKE_TOOLCHAIN_FILE)
+            message(FATAL_ERROR "[${BD_NAME}] OS=android requires the outer configure to set CMAKE_TOOLCHAIN_FILE (the NDK's android.toolchain.cmake)")
+        endif()
+        list(APPEND _configure_args
+            -DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE}
+            -DANDROID_ABI=${ANDROID_ABI}
+            -DANDROID_PLATFORM=${ANDROID_PLATFORM}
+            -DBUILD_SHARED_LIBS=OFF)
     else()
         if(CMAKE_C_COMPILER)
             list(APPEND _configure_args -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER})
@@ -180,9 +207,10 @@ function(_bd_cmake_build srcdir)
     message(STATUS "_bd_cmake_build BD_OS: ${BD_OS}")
     message(STATUS "_bd_cmake_build BD_ARCH: ${BD_ARCH}")
 
-    # The Emscripten toolchain searches only inside the find root paths (CMAKE_FIND_ROOT_PATH_MODE_* ONLY),
-    # so the dependency prefixes must be find roots too
-    if(BD_OS STREQUAL "wasm" AND BD_DEPENDS_PREFIXES)
+    # The Emscripten and Android NDK toolchains search only inside the find root paths
+    # (CMAKE_FIND_ROOT_PATH_MODE_* ONLY by default), so the dependency prefixes must be
+    # find roots too, or a recipe's own find_package() calls won't see them.
+    if((BD_OS STREQUAL "wasm" OR BD_OS STREQUAL "android") AND BD_DEPENDS_PREFIXES)
         string(APPEND _initial_cache "set(CMAKE_FIND_ROOT_PATH \"${BD_DEPENDS_PREFIXES}\" CACHE STRING \"\" FORCE)\n")
     endif()
 
@@ -249,6 +277,68 @@ function(_bd_ensure_sonames os name install_dir)
     endforeach()
 endfunction()
 
+# Patch RPATH so a dep point to its sibling libraries
+function(_bd_relocatable_elf os name install_dir depends_prefixes)
+    if(os STREQUAL "windows" OR os STREQUAL "macos" OR os STREQUAL "wasm" OR os STREQUAL "ios")
+        return()
+    endif()
+
+    # A STATIC build only consumes the .a; skip fixing up any .so the recipe's
+    # own CMakeLists built alongside it regardless of BUILD_SHARED_LIBS.
+    if(DEP_STATIC)
+        return()
+    endif()
+
+    if(NOT EXISTS "${install_dir}/lib")
+        return()
+    endif()
+
+    file(GLOB _shared_libs "${install_dir}/lib/*.so" "${install_dir}/lib/*.so.*")
+    if(NOT _shared_libs)
+        return()
+    endif()
+
+    find_program(PATCHELF NAMES patchelf)
+    if(NOT PATCHELF)
+        message(FATAL_ERROR "[${name}] patchelf not found")
+    endif()
+
+    get_filename_component(_install_lib "${install_dir}/lib" ABSOLUTE)
+    set(_rpath_entries "\$ORIGIN")
+    foreach(_prefix ${depends_prefixes})
+        if(EXISTS "${_prefix}/lib")
+            get_filename_component(_dep_lib "${_prefix}/lib" ABSOLUTE)
+            file(RELATIVE_PATH _rel "${_install_lib}" "${_dep_lib}")
+            list(APPEND _rpath_entries "\$ORIGIN/${_rel}")
+        endif()
+    endforeach()
+
+    list(REMOVE_DUPLICATES _rpath_entries)
+    list(JOIN _rpath_entries ":" _rpath)
+
+    foreach(_shared_lib ${_shared_libs})
+        if(IS_SYMLINK "${_shared_lib}")
+            continue()
+        endif()
+
+        execute_process(COMMAND "${PATCHELF}" --print-rpath "${_shared_lib}"
+                        OUTPUT_VARIABLE _current_rpath OUTPUT_STRIP_TRAILING_WHITESPACE
+                        ERROR_QUIET RESULT_VARIABLE _result)
+        if(NOT _result EQUAL 0)
+            continue()
+        endif()
+        if(_current_rpath STREQUAL _rpath)
+            continue()
+        endif()
+
+        execute_process(COMMAND "${PATCHELF}" --set-rpath "${_rpath}" "${_shared_lib}"
+                        RESULT_VARIABLE _result)
+        if(NOT _result EQUAL 0)
+            message(FATAL_ERROR "[${name}] patchelf failed for ${_shared_lib}")
+        endif()
+    endforeach()
+endfunction()
+
 # macOS: make installed dylibs relocatable, and point them at sibling deps'
 # lib directories so transitive runtime dependencies can be found.
 function(_bd_relocatable_macos os name install_dir depends_prefixes)
@@ -291,6 +381,10 @@ function(_bd_recipe_sig recipe_dir os arch out)
         if(NOT os STREQUAL "wasm" AND (_file STREQUAL "${recipe_dir}/wasm.cmake" OR _file MATCHES "^${recipe_dir}/patch/wasm/"))
             continue()
         endif()
+        # Same for the android overlay (android.cmake, patch/android/)
+        if(NOT os STREQUAL "android" AND (_file STREQUAL "${recipe_dir}/android.cmake" OR _file MATCHES "^${recipe_dir}/patch/android/"))
+            continue()
+        endif()
         file(SHA256 "${_file}" _hash)
         string(APPEND _sig "|${_hash}")
     endforeach()
@@ -327,6 +421,11 @@ function(build_dep)
     # The wasm overlay of the recipe: DEP_CMAKE_ARGS_WASM, DEP_PATCHES_WASM (patch/wasm/)
     if(BD_OS STREQUAL "wasm" AND EXISTS "${BD_RECIPE_DIR}/wasm.cmake")
         include("${BD_RECIPE_DIR}/wasm.cmake")
+    endif()
+
+    # The android overlay of the recipe: DEP_CMAKE_ARGS_ANDROID, DEP_PATCHES_ANDROID (patch/android/)
+    if(BD_OS STREQUAL "android" AND EXISTS "${BD_RECIPE_DIR}/android.cmake")
+        include("${BD_RECIPE_DIR}/android.cmake")
     endif()
 
     # Apply platform-specific overrides
